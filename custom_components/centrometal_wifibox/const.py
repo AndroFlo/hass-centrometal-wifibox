@@ -5,9 +5,9 @@ DOMAIN = "centrometal_wifibox"
 CONF_NAME = "name"
 CONF_SERIAL = "serial"
 CONF_PRODUCT = "product"
-# Optional 40-hex `_sign` captured from a real cloud REFRESH, used as the replay variant.
-# Left empty by default: no capture of ours is shipped with the integration.
-CONF_REFRESH_SIGN = "refresh_sign"
+# The password the box uses to log in to the MQTT broker. It is also the variable part
+# of the key that signs every message (see protocol.py).
+CONF_PASSWORD = "password"
 
 # Boiler type as it appears in the MQTT topics (cm.inst.<product>.<serial>).
 DEFAULT_PRODUCT = "biopl"
@@ -21,3 +21,7 @@ SIGNAL_NEW_KEYS = "centrometal_wifibox_new_keys"
 
 # Prefix used for unmapped raw codes, mirroring the cloud integration convention.
 UNKNOWN_PREFIX = "{?}"
+
+# Synthetic value: the last active error/warning code, ALARM_NONE once the boiler cleared it.
+ALARM_KEY = "ALARM"
+ALARM_NONE = "OK"

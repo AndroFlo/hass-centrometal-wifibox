@@ -3,35 +3,37 @@
     "step": {
       "user": {
         "title": "Centrometal WiFi-Box (local)",
-        "description": "Home Assistant lira la chaudière via son propre broker MQTT (par ex. l'add-on Mosquitto). Dirigez la WiFi-Box vers ce broker : redirigez le nom DNS portal.centrometal.hr vers l'hôte du broker et autorisez la connexion de la box sur le broker.",
+        "description": "Home Assistant dialogue avec la chaudière via son propre broker MQTT (par ex. l'add-on Mosquitto). Dirigez la WiFi-Box vers ce broker : redirigez le nom DNS portal.centrometal.hr vers l'hôte du broker et autorisez la connexion de la box sur le broker. Le mot de passe MQTT de la box sert à signer les messages qui lui sont envoyés.",
         "data": {
           "name": "Nom",
           "serial": "Numéro de série de la WiFi-Box (ex. XXXXXXXX)",
-          "product": "Type de chaudière dans le topic MQTT (ex. biopl)",
-          "refresh_sign": "_sign d'un REFRESH capturé (facultatif, 40 hex) — laissez vide sauf si vous en avez capturé un depuis le vrai cloud ; l'intégration teste alors aussi cette variante de rejeu"
+          "password": "Mot de passe MQTT de la WiFi-Box (celui avec lequel elle se connecte au broker)",
+          "product": "Type de chaudière dans le topic MQTT (ex. biopl)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Centrometal WiFi-Box (local)",
+        "description": "Depuis la version 0.2.0, l'intégration signe ses messages vers la WiFi-Box, ce qui demande le mot de passe avec lequel la box se connecte au broker MQTT (celui configuré pour elle dans le broker).",
+        "data": {
+          "password": "Mot de passe MQTT de la WiFi-Box (celui avec lequel elle se connecte au broker)"
+        }
+      },
+      "reconfigure": {
+        "title": "Centrometal WiFi-Box (local)",
+        "description": "Modifier le mot de passe MQTT de la WiFi-Box utilisé pour signer les messages.",
+        "data": {
+          "password": "Mot de passe MQTT de la WiFi-Box (celui avec lequel elle se connecte au broker)"
         }
       }
     },
     "abort": {
       "already_configured": "Cette WiFi-Box est déjà configurée.",
-      "mqtt_unavailable": "Aucun broker MQTT n'est configuré dans Home Assistant. Configurez d'abord l'intégration MQTT (par ex. l'add-on Mosquitto)."
+      "mqtt_unavailable": "Aucun broker MQTT n'est configuré dans Home Assistant. Configurez d'abord l'intégration MQTT (par ex. l'add-on Mosquitto).",
+      "reauth_successful": "Mot de passe enregistré.",
+      "reconfigure_successful": "Mot de passe enregistré."
     },
     "error": {
-      "invalid_sign": "Le _sign doit faire exactement 40 caractères hexadécimaux, ou rester vide."
-    }
-  },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Centrometal WiFi-Box (local)",
-        "description": "Facultatif : le `_sign` d'un REFRESH capturé depuis le vrai cloud Centrometal. Laissez vide pour ne tester que les variantes sans signature.",
-        "data": {
-          "refresh_sign": "_sign d'un REFRESH capturé (facultatif, 40 hex) — laissez vide sauf si vous en avez capturé un depuis le vrai cloud ; l'intégration teste alors aussi cette variante de rejeu"
-        }
-      }
-    },
-    "error": {
-      "invalid_sign": "Le _sign doit faire exactement 40 caractères hexadécimaux, ou rester vide."
+      "password_required": "Le mot de passe est obligatoire."
     }
   }
 }

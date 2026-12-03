@@ -6,14 +6,11 @@ pointed at that same broker (redirect DNS `portal.centrometal.hr` to the broker 
 and let the broker accept the box's connection).
 
 The box publishes to `cm.inst.<product>.<serial>` and subscribes to
-`cm.srv.<product>.<serial>`. It only dumps its `B_*`/`C1B_*`/`CNT_*` values in reply to a
-server `{"REFRESH":0}`. So this bridge subscribes to the box's topic, answers its `_sync`
-handshake, and periodically publishes REFRESH to pull values.
-
-Inbound messages carry a 40-hex `_sign` whose algorithm is unknown. REFRESH is a harmless
-read, so the variants are probed (zero `_sign` / no `_sign`, plus a replay of a `_sign`
-captured from the real cloud if the user configured one) until one triggers a dump, then
-that variant is kept. NO control command is ever sent.
+`cm.srv.<product>.<serial>`. This bridge plays the part of the Centrometal server:
+it answers the box's `_sync` handshake, acknowledges its PING and error/warning
+messages, asks for values (REFRESH, RSTAT) and sends control commands (CMD, SCCMD).
+Every message it sends is signed (see protocol.py); every message the box sends is
+checked against the same key, which tells whether the configured password is right.
 """
 
 from __future__ import annotations
@@ -21,15 +18,26 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import Any, Callable
 
 from homeassistant.components import mqtt
 from homeassistant.core import HomeAssistant, callback
 
+from . import protocol
+
 _LOGGER = logging.getLogger(__name__)
 
-REFRESH_INTERVAL = 30       # seconds between pulls once a variant works
-VARIANT_TIMEOUT = 8         # seconds to wait for a dump after a REFRESH
+REFRESH_INTERVAL = 600      # seconds between full value dumps (the box also pushes changes)
+RSTAT_INTERVAL = 60         # seconds between counter (CNT_*) requests
+
+# Box fields that are protocol bookkeeping, not boiler values.
+_META_KEYS = {"clMsgId", "srvMsgId", "_sign", "_token", "_sync", "PING"}
+
+
+def is_alarm(key: str) -> bool:
+    """Error (E…) and warning (W…) codes, which the box wants acknowledged."""
+    return key[:1] in ("E", "W")
 
 
 class MqttBridge:
@@ -40,18 +48,23 @@ class MqttBridge:
         hass: HomeAssistant,
         serial: str,
         product: str,
-        on_values: Callable[[str, dict[str, Any]], None],
-        refresh_sign: str | None = None,
+        password: str,
+        on_values: Callable[[dict[str, Any]], None],
+        on_status: Callable[[], None],
     ) -> None:
         self.hass = hass
         self.serial = serial
-        self.product = product
         self.on_values = on_values
-        self.refresh_sign = (refresh_sign or "").strip() or None
+        self.on_status = on_status
+        self.key = protocol.sign_key(password)
         self.inst_topic = f"cm.inst.{product}.{serial}"   # box -> us
         self.srv_topic = f"cm.srv.{product}.{serial}"      # us -> box
-        self.srv_msg_id = 700000
-        self.dump_event = asyncio.Event()
+        self.srv_msg_id = 1
+        self.cl_msg_id = 0
+        # None until a signed message arrives, then whether its `_sign` matched our key.
+        self.signature_ok: bool | None = None
+        # time.monotonic() of the last message from the box, None before the first one.
+        self.last_seen: float | None = None
         self._unsub: Callable[[], None] | None = None
         self._task: asyncio.Task | None = None
 
@@ -60,10 +73,9 @@ class MqttBridge:
             self.hass, self.inst_topic, self._on_message, qos=0
         )
         self._task = self.hass.async_create_background_task(
-            self._refresh_loop(), "centrometal_wifibox_refresh"
+            self._poll_loop(), "centrometal_wifibox_poll"
         )
-        _LOGGER.info("Subscribed to %s; publishing REFRESH on %s",
-                     self.inst_topic, self.srv_topic)
+        _LOGGER.info("Listening to %s, talking on %s", self.inst_topic, self.srv_topic)
 
     async def async_stop(self) -> None:
         if self._task is not None:
@@ -71,36 +83,51 @@ class MqttBridge:
         if self._unsub is not None:
             self._unsub()
 
+    # --- outgoing ---------------------------------------------------------------------
+
     def _next_id(self) -> int:
         self.srv_msg_id += 1
         return self.srv_msg_id
 
-    def _refresh_variants(self) -> list[tuple[str, str]]:
-        variants: list[tuple[str, str]] = []
-        if self.refresh_sign:
-            variants.append(
-                ("A/replay",
-                 json.dumps({"REFRESH": 0, "srvMsgId": self._next_id(),
-                             "_sign": self.refresh_sign}))
-            )
-        variants.append(
-            ("B/zero-sign",
-             json.dumps({"REFRESH": 0, "srvMsgId": self._next_id(), "_sign": "0" * 40}))
-        )
-        variants.append(
-            ("C/no-sign",
-             json.dumps({"REFRESH": 0, "srvMsgId": self._next_id()}))
-        )
-        return variants
-
-    async def _publish(self, payload: str) -> None:
+    async def _send(self, fields: list[tuple[str, Any]]) -> None:
+        payload = protocol.build(self.key, fields)
         await mqtt.async_publish(self.hass, self.srv_topic, payload, qos=0)
         _LOGGER.debug("-> box %s %s", self.srv_topic, payload)
+
+    def _send_soon(self, fields: list[tuple[str, Any]]) -> None:
+        self.hass.async_create_task(self._send(fields))
+
+    async def async_command(self, name: str, value: Any) -> None:
+        """Send a command such as CMD 1, CMD 0, SCCMD 1, REFRESH 0 or RSTAT ALL."""
+        await self._send([(name, value), ("srvMsgId", self._next_id())])
+
+    def _ack(self, key: str, value: Any) -> None:
+        # The server writes srvMsgId as a string in acknowledgements.
+        self._send_soon([(f"{key}_ACK", value), ("srvMsgId", str(self._next_id()))])
+
+    # --- incoming ---------------------------------------------------------------------
+
+    def _check_signature(self, payload: str) -> None:
+        ok = protocol.verify(self.key, payload)
+        if ok is None or ok == self.signature_ok:
+            return
+        self.signature_ok = ok
+        if ok:
+            _LOGGER.info("WiFi-Box %s: message signature verified, password is right",
+                         self.serial)
+        else:
+            _LOGGER.warning(
+                "WiFi-Box %s: message signature does not match. The configured password "
+                "is probably wrong (it is the password the box uses to log in to the MQTT "
+                "broker); the box will ignore the commands we send", self.serial)
+        self.on_status()
 
     @callback
     def _on_message(self, msg: mqtt.ReceiveMessage) -> None:
         payload = msg.payload
         _LOGGER.debug("box-> %s %s", msg.topic, payload)
+        if isinstance(payload, bytes):
+            payload = payload.decode("utf-8", "replace")
         try:
             data = json.loads(payload)
         except (json.JSONDecodeError, ValueError, TypeError):
@@ -108,48 +135,58 @@ class MqttBridge:
         if not isinstance(data, dict):
             return
 
-        # Sync handshake: echo the token so the box considers the session live.
-        if data.get("_sync") == "id" and "_token" in data:
-            ack = json.dumps({"_sync_ACK": "ok", "_token": data["_token"],
-                              "srvMsgId": self._next_id(), "_sign": "0" * 40})
-            self.hass.async_create_task(self._publish(ack))
+        first = self.last_seen is None
+        self.last_seen = time.monotonic()
+        if first:
+            self.on_status()
+        self._check_signature(payload)
+        if isinstance(data.get("clMsgId"), (int, float)):
+            self.cl_msg_id = int(data["clMsgId"]) + 1
 
-        values = {k: v for k, v in data.items()
-                  if k.startswith("B_") or k.startswith("C1B_") or k.startswith("CNT_")}
+        if "_sync" in data:
+            # New session: the server numbering restarts.
+            self.srv_msg_id = 1
+            self._send_soon([
+                ("_sync_ACK", "ok"),
+                ("clMsgId", self.cl_msg_id),
+                ("_token", data.get("_token", "")),
+                ("srvMsgId", str(self._next_id())),
+            ])
+            # Ask for everything right away rather than waiting for the next poll.
+            self._send_soon([("REFRESH", 0), ("srvMsgId", self._next_id())])
+            self._send_soon([("RSTAT", "ALL"), ("srvMsgId", self._next_id())])
+            return
+        if first:
+            # Session already open (e.g. Home Assistant restarted): no `_sync` will come.
+            self._send_soon([("REFRESH", 0), ("srvMsgId", self._next_id())])
+
+        if "PING" in data:
+            self._ack("PING", data["PING"])
+
+        values: dict[str, Any] = {}
+        for key, value in data.items():
+            if key in _META_KEYS or key.startswith("_") or key.endswith("_ACK"):
+                continue
+            if is_alarm(key):
+                self._ack(key, value)
+            values[key] = value
         if values:
-            self.dump_event.set()
-            self.on_values(self.serial, values)
+            self.on_values(values)
 
-    async def _pull_once(self, tag: str, payload: str) -> bool:
-        self.dump_event.clear()
-        await self._publish(payload)
-        try:
-            await asyncio.wait_for(self.dump_event.wait(), VARIANT_TIMEOUT)
-            return True
-        except asyncio.TimeoutError:
-            _LOGGER.debug("REFRESH variant %s: no value dump in %ss", tag, VARIANT_TIMEOUT)
-            return False
-
-    async def _refresh_loop(self) -> None:
-        working: tuple[str, str] | None = None
+    async def _poll_loop(self) -> None:
+        elapsed = 0
         while True:
             try:
-                if working is not None:
-                    if not await self._pull_once(*working):
-                        _LOGGER.warning("REFRESH variant %s stopped answering; re-probing",
-                                        working[0])
-                        working = None
-                else:
-                    for tag, payload in self._refresh_variants():
-                        if await self._pull_once(tag, payload):
-                            working = (tag, payload)
-                            _LOGGER.info(
-                                "REFRESH variant %s works: box does not enforce inbound "
-                                "_sign; locking onto it", tag)
-                            break
-                await asyncio.sleep(REFRESH_INTERVAL)
+                await asyncio.sleep(RSTAT_INTERVAL)
+                elapsed += RSTAT_INTERVAL
+                # Silent box (not connected yet): nobody to poll.
+                if self.last_seen is None:
+                    continue
+                if elapsed >= REFRESH_INTERVAL:
+                    elapsed = 0
+                    await self.async_command("REFRESH", 0)
+                await self.async_command("RSTAT", "ALL")
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - keep the loop alive on transient errors
-                _LOGGER.exception("REFRESH loop error; retrying")
-                await asyncio.sleep(REFRESH_INTERVAL)
+                _LOGGER.exception("Poll loop error; retrying")

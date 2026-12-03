@@ -17,13 +17,13 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .codes import DIAGNOSTIC_CODES, KNOWN_CODES
-from .const import DOMAIN, MANUFACTURER, UNKNOWN_PREFIX
+from .const import DOMAIN, UNKNOWN_PREFIX
 from .coordinator import WifiboxCoordinator
+from .entity import WifiboxEntity
 
 # Units for which a numeric value is a live measurement.
 _MEASUREMENT_UNITS = {"rpm", "% O2", "kOhm", "%"}
@@ -49,6 +49,7 @@ async def async_setup_entry(
         if new_entities:
             async_add_entities(new_entities)
 
+    async_add_entities([WifiboxSignatureSensor(coordinator)])
     # Any codes already received before the platform loaded.
     _add_entities()
     entry.async_on_unload(
@@ -56,17 +57,13 @@ async def async_setup_entry(
     )
 
 
-class WifiboxSensor(SensorEntity):
+class WifiboxSensor(WifiboxEntity, SensorEntity):
     """A single raw code exposed as a sensor."""
 
-    _attr_should_poll = False
-    _attr_has_entity_name = False
-
     def __init__(self, coordinator: WifiboxCoordinator, code: str) -> None:
-        self.coordinator = coordinator
+        super().__init__(coordinator)
         self.code = code
-        serial = coordinator.serial or "centrometal"
-        self._attr_unique_id = f"{serial}_{code}"
+        self._attr_unique_id = f"{self.serial}_{code}"
 
         desc = KNOWN_CODES.get(code)
         if desc is not None:
@@ -97,22 +94,27 @@ class WifiboxSensor(SensorEntity):
     def available(self) -> bool:
         return self.code in self.coordinator.data
 
-    @property
-    def device_info(self) -> DeviceInfo:
-        serial = self.coordinator.serial or "centrometal"
-        product = self.coordinator.data.get("B_PRODNAME") or "WiFi-Box"
-        return DeviceInfo(
-            identifiers={(DOMAIN, serial)},
-            manufacturer=MANUFACTURER,
-            name=f"{MANUFACTURER} {product}",
-            model=self.coordinator.data.get("B_PRODNAME"),
-            sw_version=self.coordinator.data.get("B_VER"),
-            serial_number=serial,
-        )
 
-    async def async_added_to_hass(self) -> None:
-        self.async_on_remove(
-            async_dispatcher_connect(
-                self.hass, self.coordinator.signal_update, self.async_write_ha_state
-            )
-        )
+class WifiboxSignatureSensor(WifiboxEntity, SensorEntity):
+    """Whether the box's messages are signed with the key from the configured password.
+
+    `verified` means the password is right and commands will be accepted; `mismatch`
+    means it is wrong (or the box uses another key); `unknown` until a signed message.
+    """
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["verified", "mismatch", "unknown"]
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:shield-key"
+
+    def __init__(self, coordinator: WifiboxCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_name = "WiFi-Box Signature"
+        self._attr_unique_id = f"{self.serial}_signature"
+
+    @property
+    def native_value(self) -> str:
+        ok = self.coordinator.bridge.signature_ok
+        if ok is None:
+            return "unknown"
+        return "verified" if ok else "mismatch"

@@ -2,49 +2,31 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import voluptuous as vol
 
 from homeassistant.components import mqtt
-from homeassistant.config_entries import (
-    ConfigEntry,
-    ConfigFlow,
-    ConfigFlowResult,
-    OptionsFlow,
-)
-from homeassistant.core import callback
+from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 
 from .const import (
     CONF_NAME,
+    CONF_PASSWORD,
     CONF_PRODUCT,
-    CONF_REFRESH_SIGN,
     CONF_SERIAL,
     DEFAULT_NAME,
     DEFAULT_PRODUCT,
     DOMAIN,
 )
 
-SIGN_LENGTH = 40
-
-
-def _invalid_sign(value: str) -> bool:
-    """A `_sign`, when given, must be 40 hex characters."""
-    if not value:
-        return False
-    if len(value) != SIGN_LENGTH:
-        return True
-    try:
-        int(value, 16)
-    except ValueError:
-        return True
-    return False
+_PASSWORD_SCHEMA = vol.Schema({vol.Required(CONF_PASSWORD): str})
 
 
 class WifiboxConfigFlow(ConfigFlow, domain=DOMAIN):
-    """Handle the initial setup."""
+    """Handle the initial setup, re-authentication and reconfiguration."""
 
-    VERSION = 1
+    VERSION = 2
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -56,14 +38,14 @@ class WifiboxConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             serial = user_input[CONF_SERIAL].strip()
-            sign = user_input.get(CONF_REFRESH_SIGN, "").strip()
-            if _invalid_sign(sign):
-                errors[CONF_REFRESH_SIGN] = "invalid_sign"
+            password = user_input[CONF_PASSWORD].strip()
+            if not password:
+                errors[CONF_PASSWORD] = "password_required"
             else:
                 await self.async_set_unique_id(f"{DOMAIN}_{serial}")
                 self._abort_if_unique_id_configured()
                 user_input[CONF_SERIAL] = serial
-                user_input[CONF_REFRESH_SIGN] = sign
+                user_input[CONF_PASSWORD] = password
                 return self.async_create_entry(
                     title=user_input.get(CONF_NAME, DEFAULT_NAME), data=user_input
                 )
@@ -72,40 +54,45 @@ class WifiboxConfigFlow(ConfigFlow, domain=DOMAIN):
             {
                 vol.Required(CONF_NAME, default=DEFAULT_NAME): str,
                 vol.Required(CONF_SERIAL): str,
+                vol.Required(CONF_PASSWORD): str,
                 vol.Required(CONF_PRODUCT, default=DEFAULT_PRODUCT): str,
-                vol.Optional(CONF_REFRESH_SIGN, default=""): str,
             }
         )
-        return self.async_show_form(
-            step_id="user", data_schema=schema, errors=errors
-        )
+        return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
 
-    @staticmethod
-    @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> WifiboxOptionsFlow:
-        return WifiboxOptionsFlow()
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> ConfigFlowResult:
+        """Entries made before 0.2.0 have no password: ask for it."""
+        return await self.async_step_reauth_confirm()
 
-
-class WifiboxOptionsFlow(OptionsFlow):
-    """Let the replay `_sign` be set or changed after setup."""
-
-    async def async_step_init(
+    async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        return await self._password_step("reauth_confirm", user_input)
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        return await self._password_step("reconfigure", user_input)
+
+    async def _password_step(
+        self, step_id: str, user_input: dict[str, Any] | None
     ) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            sign = user_input.get(CONF_REFRESH_SIGN, "").strip()
-            if _invalid_sign(sign):
-                errors[CONF_REFRESH_SIGN] = "invalid_sign"
+            password = user_input[CONF_PASSWORD].strip()
+            if not password:
+                errors[CONF_PASSWORD] = "password_required"
             else:
-                return self.async_create_entry(data={CONF_REFRESH_SIGN: sign})
-
-        current = self.config_entry.options.get(
-            CONF_REFRESH_SIGN, self.config_entry.data.get(CONF_REFRESH_SIGN, "")
-        )
-        schema = vol.Schema(
-            {vol.Optional(CONF_REFRESH_SIGN, default=current): str}
-        )
+                entry = (
+                    self._get_reauth_entry()
+                    if step_id == "reauth_confirm"
+                    else self._get_reconfigure_entry()
+                )
+                return self.async_update_reload_and_abort(
+                    entry, data_updates={CONF_PASSWORD: password}
+                )
         return self.async_show_form(
-            step_id="init", data_schema=schema, errors=errors
+            step_id=step_id, data_schema=_PASSWORD_SCHEMA, errors=errors
         )

@@ -3,35 +3,37 @@
     "step": {
       "user": {
         "title": "Centrometal WiFi-Box (local)",
-        "description": "Home Assistant will read the boiler through its own MQTT broker (e.g. the Mosquitto add-on). Point the WiFi-Box at that broker: redirect the DNS name portal.centrometal.hr to the broker host and let the broker accept the box's connection.",
+        "description": "Home Assistant talks to the boiler through its own MQTT broker (e.g. the Mosquitto add-on). Point the WiFi-Box at that broker: redirect the DNS name portal.centrometal.hr to the broker host and let the broker accept the box's login. The box's MQTT password is needed to sign the messages sent to it.",
         "data": {
           "name": "Name",
           "serial": "WiFi-Box serial (e.g. XXXXXXXX)",
-          "product": "Boiler type in the MQTT topic (e.g. biopl)",
-          "refresh_sign": "Captured REFRESH _sign (optional, 40 hex) — leave empty unless you captured one from the real cloud; the integration then also probes that replay variant"
+          "password": "WiFi-Box MQTT password (the one it logs in to the broker with)",
+          "product": "Boiler type in the MQTT topic (e.g. biopl)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Centrometal WiFi-Box (local)",
+        "description": "Since version 0.2.0 the integration signs its messages to the WiFi-Box, which needs the password the box logs in to the MQTT broker with (the same one configured for it in the broker).",
+        "data": {
+          "password": "WiFi-Box MQTT password (the one it logs in to the broker with)"
+        }
+      },
+      "reconfigure": {
+        "title": "Centrometal WiFi-Box (local)",
+        "description": "Change the WiFi-Box MQTT password used to sign messages.",
+        "data": {
+          "password": "WiFi-Box MQTT password (the one it logs in to the broker with)"
         }
       }
     },
     "abort": {
       "already_configured": "This WiFi-Box is already configured.",
-      "mqtt_unavailable": "No MQTT broker is configured in Home Assistant. Set up the MQTT integration (e.g. the Mosquitto add-on) first."
+      "mqtt_unavailable": "No MQTT broker is configured in Home Assistant. Set up the MQTT integration (e.g. the Mosquitto add-on) first.",
+      "reauth_successful": "Password saved.",
+      "reconfigure_successful": "Password saved."
     },
     "error": {
-      "invalid_sign": "The _sign must be exactly 40 hexadecimal characters, or left empty."
-    }
-  },
-  "options": {
-    "step": {
-      "init": {
-        "title": "Centrometal WiFi-Box (local)",
-        "description": "Optional: the `_sign` of a REFRESH captured from the real Centrometal cloud. Leave empty to only probe the unsigned variants.",
-        "data": {
-          "refresh_sign": "Captured REFRESH _sign (optional, 40 hex) — leave empty unless you captured one from the real cloud; the integration then also probes that replay variant"
-        }
-      }
-    },
-    "error": {
-      "invalid_sign": "The _sign must be exactly 40 hexadecimal characters, or left empty."
+      "password_required": "The password is required."
     }
   }
 }

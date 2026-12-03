@@ -73,6 +73,8 @@ KNOWN_CODES: dict[str, list] = {
     "B_sng": [None, "mdi:lightning-bolt", None, "Power Rating"],
     "B_KONF": [None, "mdi:cog", None, "Configuration"],
     "B_INST": [None, "mdi:cog", None, "Installation Type"],
+    # Synthetic: last active error/warning code reported by the box, "OK" once cleared.
+    "ALARM": [None, "mdi:alert-circle", None, "Alarm"],
     # --- Heating circuit 1 ---
     "C1B_Tpol1": [_C, "mdi:thermometer", _TEMP, "Circuit 1 Flow Temperature"],
     "C1B_Tsob1": [_C, "mdi:thermometer", _TEMP, "Circuit 1 Room Temperature"],

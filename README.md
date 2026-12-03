@@ -1,20 +1,20 @@
 # Centrometal WiFi-Box — local Home Assistant integration
 
-Home Assistant integration that reads a Centrometal boiler fitted with a **CM WiFi-Box**
+Home Assistant integration that talks to a Centrometal boiler fitted with a **CM WiFi-Box**
 **through your own MQTT broker** (e.g. the Mosquitto add-on), so the boiler keeps reporting
-to Home Assistant **even if the Centrometal cloud (`portal.centrometal.hr`) is unreachable**.
+to — and obeying — Home Assistant **even if the Centrometal cloud (`portal.centrometal.hr`)
+is unreachable**.
 
 The WiFi-Box already speaks MQTT — that is how it talks to the cloud — but in a proprietary
-Centrometal dialect (topics `cm.inst/cm.srv`, a `_sync` handshake, a `REFRESH` trigger,
-`B_*` payloads), not generic MQTT with Home Assistant discovery. This integration acts as a
-**client of your MQTT broker**: it subscribes to the box's topic, answers its handshake,
-periodically pulls all values, and turns each raw code into a Home Assistant sensor. It is
-part of the same ecosystem as
+Centrometal dialect (topics `cm.inst/cm.srv`, a `_sync` handshake, `B_*` payloads, every
+message signed), not generic MQTT with Home Assistant discovery. This integration acts as a
+**client of your MQTT broker** and plays the part of the Centrometal server: it answers the
+box's handshake, acknowledges its pings and alarms, pulls values, sends commands, and turns
+each raw code into a Home Assistant entity. It is part of the same ecosystem as
 [`hass-centrometal-boiler`](https://github.com/AndroFlo/hass-centrometal-boiler) (the cloud
 integration) and reuses the same raw codes, so the same boiler reads the same way.
 
-> **Status: read-only (phase 1).** The integration only *reads* values — it never sends a
-> control command (turn on/off, setpoints). Target boiler: **BioTec Plus** (`biopl`).
+Target boiler: **BioTec Plus** (`biopl`).
 
 ## How it works
 
@@ -27,16 +27,34 @@ CM WiFi-Box ──MQTT──► your broker (Mosquitto) ◄──MQTT── this
 1. The box connects to your MQTT broker (see **Requirements**) and publishes to
    `cm.inst.<product>.<serial>`; it subscribes to `cm.srv.<product>.<serial>`.
 2. This integration (an MQTT client, `dependencies: ["mqtt"]`) subscribes to the box's topic.
-3. It answers the box's `_sync` handshake.
-4. It periodically publishes `{"REFRESH":0}` on the server topic to pull every value — the
-   box only dumps its `B_*`/`C1B_*`/`CNT_*` values in reply to a REFRESH.
-5. Each raw code becomes a push sensor (`local_push`).
+3. It answers the box's `_sync` handshake, then asks for every value (`REFRESH`) and the
+   counters (`RSTAT`). The box also pushes changes on its own; `RSTAT` is repeated every
+   minute and `REFRESH` every ten minutes.
+4. It acknowledges the box's `PING` and its error/warning codes, as the cloud does.
+5. Each raw code becomes a push sensor (`local_push`); the switch and button send commands.
 
-Inbound messages carry a 40-hex `_sign` whose algorithm is unknown. Because a REFRESH is a
-harmless read, the bridge probes REFRESH variants until one triggers a value dump, then keeps
-it: zero `_sign`, no `_sign`, and — only if you configured one — a replay of a `_sign` you
-captured yourself from the real cloud. No capture is shipped with the integration. The HA log
-says which variant worked, which also answers whether the box verifies inbound signatures.
+### Message signature
+
+Every message carries a `_sign`: the HMAC-SHA1 of the compact JSON of the other fields, keyed
+with the box's **MQTT password** followed by the end of a constant found in the box firmware
+(the same for every box). This was reverse engineered by
+[scr34m](https://github.com/scr34m/centrometal-wifibox) — many thanks. The integration signs
+everything it sends and checks every message the box sends: the **WiFi-Box Signature**
+diagnostic sensor reads `verified` once the box's own messages match the configured password,
+which tells you commands will be accepted. `mismatch` means the password is wrong.
+
+## Entities
+
+| Entity | What it does |
+|---|---|
+| One sensor per raw code (`B_*`, `C1B_*`, `CNT_*`…) | Values; unmapped codes appear as disabled `{?} <code>` sensors |
+| **Boiler Switch** | `CMD 1` / `CMD 0`; its state follows `B_STATE` (`OFF` = off) |
+| **Pellet Mode** button | `SCCMD 1`: wood → pellets (there is no remote command back to wood) |
+| **Alarm** sensor | Last error/warning code reported by the boiler, `OK` once cleared; appears with the first alarm |
+| **WiFi-Box Signature** sensor | `verified` / `mismatch` / `unknown` (diagnostic) |
+
+Heating-circuit switches are not available locally: the cloud identifies circuits by an index
+from the web-boiler.com configuration that the box itself does not report.
 
 ## Requirements
 
@@ -46,8 +64,10 @@ says which variant worked, which also answers whether the box verifies inbound s
   `portal.centrometal.hr:1883`, you must, on the network the box uses:
   1. **Redirect DNS** for `portal.centrometal.hr` to your MQTT broker host (router local DNS,
      AdGuard/Pi-hole, `dnsmasq`…).
-  2. Let the broker **accept the box's connection** (client id / username = the box serial,
-     an 8-hex password). Configure a matching MQTT user or an ACL for it.
+  2. Let the broker **accept the box's login**: client id / username = the box serial, plus
+     the box's password. Create that user in Mosquitto (add-on: *Configuration → Logins*).
+     The box publishes to `cm.inst.#` and subscribes to `cm.srv.#`; if your broker uses ACLs,
+     allow both.
 
 No port conflict here: the box connects to your existing broker on 1883 — this integration
 never opens a listening socket.
@@ -68,13 +88,13 @@ and restart.
 ## Configuration
 
 Settings → Devices & Services → **Add Integration** → *Centrometal WiFi-Box (local)*.
-Enter a name, the **WiFi-Box serial** (e.g. `XXXXXXXX`) and the **boiler type** used in the
-topic (`biopl` for BioTec Plus). Then set up DNS + broker access as above; sensors appear
-after the first value dump.
+Enter a name, the **WiFi-Box serial** (e.g. `XXXXXXXX`), the box's **MQTT password** and the
+**boiler type** used in the topic (`biopl` for BioTec Plus). Then set up DNS + broker access as
+above; sensors appear after the first value dump. To change the password later: the
+integration's ⋮ menu → *Reconfigure*.
 
-Leave the optional **captured REFRESH `_sign`** empty on a first run — you only need it if
-the box turns out to verify inbound signatures. See
-[Capturing a REFRESH `_sign`](#capturing-a-refresh-_sign) below.
+Upgrading from 0.1.x: the optional captured `_sign` is gone, and Home Assistant asks for the
+box password (a *re-authentication required* notification) before the integration starts again.
 
 Unmapped raw codes show up as disabled `{?} <code>` sensors — enable them to discover new
 values, and they can then be added to `codes.py`.
@@ -96,7 +116,7 @@ It is an 8-character hexadecimal string (digits and `A`-`F`). Where to read it:
   module is fitted. Depending on the batch it is labelled *SN*, *Serial* or *ID*.
 
 Failing all of that, read it off the network: the box authenticates to the broker with its
-serial as **client id and username** (the password is a separate 8-hex string). A broker it
+serial as **client id and username** (the password is separate, see below). A broker it
 tries to reach logs that client id on connection, so pointing its DNS at your Mosquitto and
 watching the log reveals the serial even if you have it written down nowhere:
 
@@ -108,76 +128,25 @@ grep -i "new client connected" /var/log/mosquitto/mosquitto.log
 The same serial appears in the MQTT topics themselves (`cm.inst.biopl.<serial>`), so
 subscribing to `cm.inst.#` on your broker shows it too.
 
-## Capturing a REFRESH `_sign`
+### Finding the WiFi-Box MQTT password
 
-**Try without it first.** Set the integration up with the field empty and watch the log. If you
-see `REFRESH variant B/zero-sign works` (or `C/no-sign`), your box does not check inbound
-signatures and you are done — nothing to capture. You only need this section if *no* variant
-ever answers while the box is clearly publishing (`box-> cm.inst...` lines in the log, but no
-value dump).
+It is the password the box sends when it logs in to the broker (8 characters, e.g. letters and
+digits). Ways to get it:
 
-The catch: only the **real cloud** can produce a valid `_sign`, so it can only be captured
-while the box and the cloud are still talking to each other. A broker of your own that merely
-accepts the box is not enough — with the cloud cut off, nobody sends a REFRESH any more and
-there is no signature to see. Either capture before redirecting DNS (options B and C, which
-watch the box's normal traffic), or redirect it through something that still forwards to the
-cloud (option A). MQTT on port 1883 is unencrypted, so all three only have to read the bytes.
+- **While the box still talks to the cloud**, read its login: MQTT on port 1883 is not
+  encrypted, so a capture on a machine that sees the box's traffic shows it (router, HA host
+  in the path, mirrored switch port):
 
-### Option A — Mosquitto as a man-in-the-middle bridge
+  ```bash
+  sudo tshark -i any -f 'tcp port 1883 and host <box-ip>' -Y 'mqtt.msgtype == 1' \
+      -T fields -e mqtt.clientid -e mqtt.username -e mqtt.passwd
+  ```
 
-Put your broker between the box and the cloud: it accepts the box, and forwards everything
-upstream through a **bridge**, logging both directions on the way. In `mosquitto.conf`:
+- **Through the box's serial console**: the `idpass` command prints the id, user and
+  password (see scr34m's
+  [reverse-engineering notes](https://github.com/scr34m/centrometal-reverse-engineering)).
 
-```
-connection centrometal-capture
-address portal.centrometal.hr:1883
-topic # both 0 "" ""
-
-log_type all
-log_dest file /var/log/mosquitto/capture.log
-```
-
-Redirect the box's DNS to this broker (same step as the normal setup). The box reaches the
-cloud as usual, so the cloud keeps polling, and `capture.log` records the REFRESH it sends —
-`_sign` included. Grep the log:
-
-```bash
-grep -o '"_sign":"[0-9a-f]\{40\}"' /var/log/mosquitto/capture.log | sort -u
-```
-
-Remove the `connection` block once you are done, so the box stops reaching the cloud.
-
-### Option B — tcpdump on the gateway
-
-If your router, Pi-hole or HA host sits on the path between the box and the internet:
-
-```bash
-sudo tcpdump -i any -A -s0 'tcp port 1883 and host <box-ip>' | grep -o '"_sign":"[0-9a-f]\{40\}"'
-```
-
-Let it run a few minutes: the cloud polls REFRESH regularly. Keep the `_sign` that appears in a
-packet travelling **towards** the box (server → box) alongside a `REFRESH` key — not one coming
-from the box.
-
-To see full payloads rather than just the signatures, drop the `grep`, or use
-`tshark -i any -f 'tcp port 1883' -Y mqtt -T fields -e mqtt.msg` for decoded MQTT.
-
-### Option C — port mirroring / ARP spoofing
-
-On a switch that supports it, mirror the box's port and capture with Wireshark (filter `mqtt`).
-Without a managed switch, `ettercap`/`bettercap` on your own LAN achieves the same. Only do this
-on a network you own.
-
-### Then
-
-Paste the 40-hex value into the **captured REFRESH `_sign`** field, at setup or later via
-*Configure* on the integration entry. The bridge then probes that replay variant first.
-
-Be aware of two limits. The signature is replayed with a **fresh `srvMsgId`**, so if the unknown
-algorithm covers that field the replay will not validate — in that case no variant can work and
-phase 2 stays blocked until the algorithm is understood. And the `_sign` is specific to your box:
-never paste one from someone else's capture, and treat yours as you would any other value tied to
-your installation.
+Treat it as a secret: with the serial, it is all it takes to send commands to your boiler.
 
 ## Debugging
 
@@ -187,11 +156,17 @@ logger:
     custom_components.centrometal_wifibox: debug
 ```
 
-## Roadmap
+Every message is logged (`box->` inbound, `-> box` outbound). The log also says whether the
+box's signature matches the configured password.
 
-- Phase 1 (this release): read-only, over your MQTT broker.
-- Phase 2: control commands (turn on/off, pellet mode, circuits) — only once it is confirmed
-  how the box handles the `_sign` of inbound messages.
+## Status and limits
+
+- Signature, handshake and commands follow scr34m's working implementation, which runs on a
+  Cm Pelet-set (`cmpelet`). The WiFi-Box is the same on a BioTec Plus, so the same key is
+  expected; the **WiFi-Box Signature** sensor confirms it on your installation.
+- `SCCMD` (pellet mode) is the command the cloud integration uses; it has not been checked yet
+  against the box directly.
+- Not done yet: heating-circuit switches, schedules (`PRD`/`PWR` tables).
 
 ## License
 
